@@ -16,11 +16,11 @@
     font-variant-numeric:tabular-nums; letter-spacing:-.02em; }
   #status { font-size:1.15rem; min-height:1.8em; margin:0 0 24px; }
   fieldset { border:0; padding:0; margin:0; min-width:0; }
-  fieldset:disabled { opacity:.5; }
+  fieldset:disabled { opacity:.5; } fieldset:disabled button { opacity:1; }
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 0; }
   .row > span:first-child { color:var(--dim); min-width:5.5em; }
   button, input { font:inherit; color:inherit; background:var(--deep); border:1px solid var(--line); border-radius:6px; padding:8px 14px; min-height:44px; }
-  button { cursor:pointer; } button:disabled { cursor:default; }
+  button { cursor:pointer; } button:disabled { cursor:default; opacity:.5; }
   button:hover:enabled { border-color:var(--pale); }
   button[aria-pressed=true] { border-color:var(--hot); color:var(--hot); }
   :focus-visible { outline:3px solid var(--pale); outline-offset:2px; }
@@ -41,6 +41,7 @@
   <h1>Falta para o drop</h1>
   <div id="clock" role="timer">--:--:--</div>
   <p id="status" role="status">Escolhe uma música para começar.</p>
+  <div class="row" id="transport" hidden><button id="play">Play</button></div>
 
   <fieldset id="edit">
     <label>Música (escolhe ou arrasta para aqui)<br><input type="file" id="file" accept="audio/*,video/mp4,.mp3,.m4a,.wav"></label>
@@ -70,6 +71,7 @@ const HOP = 0.01; // segundos por frame de energia
 let ctx, buf, bass = [], bassMax = 1, cands = [], drop = 0;
 let src = null, at = 0;  // at: instante do relógio de áudio em que toca o segundo 0 da música
 let target = null;       // instante (ms) em que o drop tem de bater; null = desarmado
+let pos = 0, paused = false; // pos: segundo em que ficou a pausa; paused: pausa com a app armada
 let lock = null;
 
 // Um drop é onde os graves sobem mais: média dos 8 s seguintes menos a dos 8 s anteriores.
@@ -98,7 +100,8 @@ async function load(file) {
   if (!file || target) return;
   stop();
   $('status').textContent = 'A analisar a música…';
-  $('edit').disabled = true; $('go').hidden = true;
+  pos = 0;
+  $('edit').disabled = true; $('go').hidden = $('transport').hidden = true;
   try {
     if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iPhone: toca mesmo em modo silencioso
     ctx ??= new AudioContext();
@@ -116,7 +119,7 @@ async function load(file) {
     }
     cands = detectDrops(bass);
     drop = cands[0] ?? 0;
-    $('editor').hidden = $('go').hidden = false;
+    $('editor').hidden = $('go').hidden = $('transport').hidden = false;
     $('cands').replaceChildren(...cands.map(t => {
       const b = document.createElement('button');
       b.textContent = fmt(t); b.onclick = () => { setDrop(t); listen(); };
@@ -143,7 +146,6 @@ function setDrop(t) {
 
 function stop() {
   if (src) { src.onended = null; src.stop(); src = null; }
-  $('listen').textContent = 'Ouvir o drop';
 }
 
 function playAt(when) {
@@ -151,21 +153,31 @@ function playAt(when) {
   const now = ctx.currentTime;
   src = ctx.createBufferSource();
   src.buffer = buf; src.connect(ctx.destination); at = when;
-  src.onended = () => { src = null; target ? disarm() : stop(); };
+  src.onended = () => { src = null; pos = 0; if (target) disarm(); };
   src.start(Math.max(when, now), Math.max(0, now - when));
 }
 
 async function listen() {
   await ctx.resume();
   playAt(ctx.currentTime - Math.max(0, drop - 4));
-  $('listen').textContent = 'Parar';
+}
+
+const playing = () => !!src && ctx.currentTime >= at;
+
+async function togglePlay() {
+  if (playing()) { pos = ctx.currentTime - at; paused = !!target; return stop(); }
+  await ctx.resume();
+  paused = false;
+  if (target && Date.now() < target) sync(); // antes do drop retoma no ponto certo para bater a horas
+  else playAt(ctx.currentTime - pos);
 }
 
 // Recalcula o arranque a cada segundo a partir do relógio do PC, porque o relógio de áudio deriva ao longo das horas
 // e para se o PC suspender. A tocar, só salta se o erro for audível.
 function sync() {
-  if (!target) return;
+  if (!target || paused) return;
   if (ctx.state !== 'running') { ctx.resume(); return; }
+  if (playing() && Date.now() > target) return; // o drop já bateu: deixa tocar
   const lead = (+$('lead').value || 0) / 1000;
   const when = ctx.currentTime + (target - Date.now()) / 1000 - lead - (ctx.outputLatency || 0) - drop;
   if (ctx.currentTime - when >= buf.duration) return disarm();
@@ -188,6 +200,7 @@ const newYear = () => new Date(new Date().getFullYear() + 1, 0, 1).getTime();
 
 async function arm(getTarget) {
   stop();
+  pos = 0; paused = false;
   await ctx.resume();
   target = getTarget();
   setTimeout(sync, 300); // dá tempo ao browser para medir a latência de saída
@@ -201,7 +214,7 @@ async function arm(getTarget) {
   keepAwake();
 }
 function disarm() {
-  target = null; stop();
+  target = null; paused = false; pos = 0; stop();
   lock?.release(); lock = null;
   $('edit').disabled = false; $('arm').hidden = $('test').hidden = false; $('cancel').hidden = true;
   $('status').textContent = 'Desarmado. Arma outra vez quando quiseres.';
@@ -212,7 +225,8 @@ addEventListener('dragover', e => e.preventDefault());
 addEventListener('drop', e => { e.preventDefault(); load(e.dataTransfer.files[0]); });
 addEventListener('beforeunload', e => { if (target) e.preventDefault(); });
 document.querySelectorAll('[data-n]').forEach(b => b.onclick = () => setDrop(drop + +b.dataset.n));
-$('listen').onclick = () => src ? stop() : listen();
+$('listen').onclick = listen;
+$('play').onclick = togglePlay;
 $('arm').onclick = () => arm(newYear);
 $('test').onclick = () => arm(() => Date.now() + 15000);
 $('cancel').onclick = disarm;
@@ -236,7 +250,7 @@ function draw(c) {
     g.fillStyle = '#ff6b4a'; g.fillRect(p, h / 2 - low * peak * h / 2, 2, low * peak * h);
   }
   g.fillStyle = '#ffffff'; g.fillRect(x(drop) - 1, 0, 3, h);
-  if (src && ctx.currentTime > at) { g.fillStyle = '#ffd9a0'; g.fillRect(x(ctx.currentTime - at), 0, 2, h); }
+  g.fillStyle = '#ffd9a0'; g.fillRect(x(playing() ? ctx.currentTime - at : pos), 0, 2, h);
 }
 
 (function frame() {
@@ -246,6 +260,9 @@ function draw(c) {
   const text = boom ? (new Date(end).getMonth() === 0 && new Date(end).getDate() === 1 && end % 60000 === 0 ? `Feliz ${new Date(end).getFullYear()}!` : 'Drop!')
     : `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
   if ($('clock').textContent !== text) $('clock').textContent = text;
+  const label = playing() ? 'Pausa' : 'Play';
+  if ($('play').textContent !== label) $('play').textContent = label;
+  $('play').disabled = !!target && !paused && !playing(); // armado e à espera: nada para pausar
   if (buf && !$('editor').hidden) { draw($('full')); draw($('zoom')); }
   requestAnimationFrame(frame);
 })();
