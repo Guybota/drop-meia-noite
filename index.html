@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drop à meia-noite</title>
+<style>
+  :root { --night:#141a45; --deep:#0d1233; --line:#3a4384; --pale:#dfe3ff; --dim:#a4acdf; --hot:#ff6b4a; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; min-height:100vh; background:var(--night); color:var(--pale);
+    font:16px/1.5 Bahnschrift, "DIN Alternate", system-ui, sans-serif; transition:background .15s, color .15s; }
+  main { max-width:1000px; margin:auto; padding:32px 16px 48px; }
+  h1 { font-size:1rem; font-weight:400; color:var(--dim); margin:0; }
+  #clock { font-size:clamp(3.4rem, 17vw, 11rem); line-height:1.05; font-weight:700; font-stretch:condensed;
+    font-variant-numeric:tabular-nums; letter-spacing:-.02em; }
+  #status { font-size:1.15rem; min-height:1.8em; margin:0 0 24px; }
+  fieldset { border:0; padding:0; margin:0; min-width:0; }
+  fieldset:disabled { opacity:.5; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 0; }
+  .row > span:first-child { color:var(--dim); min-width:5.5em; }
+  button, input { font:inherit; color:inherit; background:var(--deep); border:1px solid var(--line); border-radius:6px; padding:8px 14px; min-height:44px; }
+  button { cursor:pointer; } button:disabled { cursor:default; }
+  button:hover:enabled { border-color:var(--pale); }
+  button[aria-pressed=true] { border-color:var(--hot); color:var(--hot); }
+  :focus-visible { outline:3px solid var(--pale); outline-offset:2px; }
+  #file { width:100%; }
+  #lead { width:6.5em; }
+  #arm { background:var(--hot); border-color:var(--hot); color:var(--deep); font-weight:700; font-size:1.2rem; padding:12px 24px; }
+  canvas { display:block; width:100%; background:var(--deep); border-radius:6px; cursor:crosshair; margin-top:8px; touch-action:manipulation; }
+  #full { height:120px; } #zoom { height:90px; }
+  #dropTime { font-size:1.5rem; font-weight:700; color:var(--hot); font-variant-numeric:tabular-nums; min-width:5.2em; }
+  small { color:var(--dim); }
+  body.boom { background:var(--hot); color:var(--deep); }
+  body.boom :is(h1, small, .row > span:first-child, #dropTime) { color:var(--deep); }
+  body.boom :is(button, input) { color:var(--pale); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Falta para o drop</h1>
+  <div id="clock" role="timer">--:--:--</div>
+  <p id="status" role="status">Escolhe uma música para começar.</p>
+
+  <fieldset id="edit">
+    <label>Música (escolhe ou arrasta para aqui)<br><input type="file" id="file" accept="audio/*,video/mp4,.mp3,.m4a,.wav"></label>
+    <div id="editor" hidden>
+      <canvas id="full" aria-label="Música inteira: clica para escolher o drop"></canvas>
+      <canvas id="zoom" aria-label="4 segundos à volta do drop: clica para afinar"></canvas>
+      <small>Em cima, a música inteira. Em baixo, 4 segundos à volta do drop. Clica em qualquer uma para mudar o drop. A laranja, os graves.</small>
+      <div class="row"><span>Detetados</span><div class="row" id="cands" style="margin:0"></div></div>
+      <div class="row"><span>Drop</span><output id="dropTime"></output>
+        <button data-n="-1">−1 s</button><button data-n="-.1">−0,1</button><button data-n="-.01">−0,01</button>
+        <button data-n=".01">+0,01</button><button data-n=".1">+0,1</button><button data-n="1">+1 s</button>
+        <button id="listen">Ouvir o drop</button></div>
+      <div class="row"><label for="lead">Adiantar o som (ms)</label><input type="number" id="lead" value="0" step="10">
+        <small>Só se o drop soar atrasado no teste, por exemplo com colunas Bluetooth (100 a 300).</small></div>
+    </div>
+  </fieldset>
+  <div class="row" id="go" hidden>
+    <button id="arm">Armar para a meia-noite</button>
+    <button id="test">Testar: drop daqui a 15 s</button>
+    <button id="cancel" hidden>Cancelar e parar a música</button>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const HOP = 0.01; // segundos por frame de energia
+let ctx, buf, bass = [], bassMax = 1, cands = [], drop = 0;
+let src = null, at = 0;  // at: instante do relógio de áudio em que toca o segundo 0 da música
+let target = null;       // instante (ms) em que o drop tem de bater; null = desarmado
+let lock = null;
+
+// Um drop é onde os graves sobem mais: média dos 8 s seguintes menos a dos 8 s anteriores.
+function detectDrops(e) {
+  const sum = [0];
+  for (const v of e) sum.push(sum.at(-1) + v);
+  const mean = (a, b) => { a = Math.max(0, a); b = Math.min(e.length, b); return b > a ? (sum[b] - sum[a]) / (b - a) : 0; };
+  const rise = (i, w) => mean(i, i + w) - mean(i - w, i);
+  const all = [];
+  for (let i = 400; i < e.length - 200; i++) all.push({ i, s: rise(i, 800) });
+  all.sort((a, b) => b.s - a.s);
+  const out = [];
+  for (const c of all) {
+    if (out.length === 4 || c.s <= 0 || c.s < all[0].s * .25) break;
+    if (out.every(o => Math.abs(o.i - c.i) > 1000)) out.push(c);
+  }
+  return out.map(({ i }) => { // afina para o ataque mais forte a ±0,2 s
+    let best = i;
+    for (let j = i - 20; j <= i + 20; j++) if (rise(j, 5) > rise(best, 5)) best = j;
+    return best * HOP;
+  });
+}
+console.assert(detectDrops(Array.from({ length: 6000 }, (_, i) => i < 3000 ? .1 : 1))[0] === 30, 'detectDrops falhou');
+
+async function load(file) {
+  if (!file || target) return;
+  stop();
+  $('status').textContent = 'A analisar a música…';
+  $('edit').disabled = true; $('go').hidden = true;
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iPhone: toca mesmo em modo silencioso
+    ctx ??= new AudioContext();
+    buf = await ctx.decodeAudioData(await file.arrayBuffer());
+    const off = new OfflineAudioContext(1, Math.ceil(buf.duration * 8000), 8000);
+    const s = off.createBufferSource(), f = off.createBiquadFilter();
+    s.buffer = buf; f.type = 'lowpass'; f.frequency.value = 150;
+    s.connect(f).connect(off.destination); s.start();
+    const d = (await off.startRendering()).getChannelData(0), n = 8000 * HOP;
+    bass = []; bassMax = 1e-6;
+    for (let i = 0; i + n <= d.length; i += n) {
+      let q = 0;
+      for (let j = i; j < i + n; j++) q += d[j] * d[j];
+      bass.push(Math.sqrt(q / n)); bassMax = Math.max(bassMax, bass.at(-1));
+    }
+    cands = detectDrops(bass);
+    drop = cands[0] ?? 0;
+    $('editor').hidden = $('go').hidden = false;
+    $('cands').replaceChildren(...cands.map(t => {
+      const b = document.createElement('button');
+      b.textContent = fmt(t); b.onclick = () => { setDrop(t); listen(); };
+      return b;
+    }));
+    setDrop(drop);
+    $('status').textContent = cands.length ? 'Drop detetado. Ouve, ajusta se for preciso e arma.' : 'Não encontrei um drop claro. Clica na onda para o escolher.';
+  } catch (err) {
+    console.error(err);
+    $('editor').hidden = true;
+    $('status').textContent = 'Não consegui ler este ficheiro. Experimenta MP3, WAV, M4A ou OGG.';
+  }
+  $('edit').disabled = false;
+}
+
+const fmt = t => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, '0').replace('.', ',')}`;
+
+function setDrop(t) {
+  stop();
+  drop = Math.min(buf.duration, Math.max(0, Math.round(t * 100) / 100));
+  $('dropTime').textContent = fmt(drop);
+  [...$('cands').children].forEach((b, i) => b.setAttribute('aria-pressed', Math.abs(cands[i] - drop) < .005));
+}
+
+function stop() {
+  if (src) { src.onended = null; src.stop(); src = null; }
+  $('listen').textContent = 'Ouvir o drop';
+}
+
+function playAt(when) {
+  stop();
+  const now = ctx.currentTime;
+  src = ctx.createBufferSource();
+  src.buffer = buf; src.connect(ctx.destination); at = when;
+  src.onended = () => { src = null; target ? disarm() : stop(); };
+  src.start(Math.max(when, now), Math.max(0, now - when));
+}
+
+async function listen() {
+  await ctx.resume();
+  playAt(ctx.currentTime - Math.max(0, drop - 4));
+  $('listen').textContent = 'Parar';
+}
+
+// Recalcula o arranque a cada segundo a partir do relógio do PC, porque o relógio de áudio deriva ao longo das horas
+// e para se o PC suspender. A tocar, só salta se o erro for audível.
+function sync() {
+  if (!target) return;
+  if (ctx.state !== 'running') { ctx.resume(); return; }
+  const lead = (+$('lead').value || 0) / 1000;
+  const when = ctx.currentTime + (target - Date.now()) / 1000 - lead - (ctx.outputLatency || 0) - drop;
+  if (ctx.currentTime - when >= buf.duration) return disarm();
+  if (src && Math.abs(when - at) < (when - ctx.currentTime > 1.5 ? 0 : .25)) return;
+  playAt(when);
+}
+setInterval(sync, 1000);
+
+async function keepAwake() {
+  try {
+    const l = await navigator.wakeLock.request('screen');
+    if (target) lock = l; else l.release();
+  } catch {
+    if (target) $('status').textContent += ' Atenção: não consegui manter o ecrã ligado. Desliga o bloqueio automático nas definições.';
+  }
+}
+document.addEventListener('visibilitychange', () => { if (target && !document.hidden) { keepAwake(); sync(); } });
+
+const newYear = () => new Date(new Date().getFullYear() + 1, 0, 1).getTime();
+
+async function arm(getTarget) {
+  stop();
+  await ctx.resume();
+  target = getTarget();
+  setTimeout(sync, 300); // dá tempo ao browser para medir a latência de saída
+  scrollTo(0, 0);
+  $('edit').disabled = true; $('arm').hidden = $('test').hidden = true; $('cancel').hidden = false;
+  const start = target - drop * 1000 - (+$('lead').value || 0);
+  $('status').textContent = (start > Date.now()
+    ? `Armado. A música arranca sozinha às ${new Date(start).toLocaleTimeString('pt-PT')}.`
+    : `Armado. Já falta menos do que a música demora a chegar ao drop, por isso começa a meio.`)
+    + ' Deixa esta página aberta e o ecrã ligado.';
+  keepAwake();
+}
+function disarm() {
+  target = null; stop();
+  lock?.release(); lock = null;
+  $('edit').disabled = false; $('arm').hidden = $('test').hidden = false; $('cancel').hidden = true;
+  $('status').textContent = 'Desarmado. Arma outra vez quando quiseres.';
+}
+
+$('file').onchange = e => load(e.target.files[0]);
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); load(e.dataTransfer.files[0]); });
+addEventListener('beforeunload', e => { if (target) e.preventDefault(); });
+document.querySelectorAll('[data-n]').forEach(b => b.onclick = () => setDrop(drop + +b.dataset.n));
+$('listen').onclick = () => src ? stop() : listen();
+$('arm').onclick = () => arm(newYear);
+$('test').onclick = () => arm(() => Date.now() + 15000);
+$('cancel').onclick = disarm;
+
+const range = c => c.id === 'full' ? [0, buf.duration] : [drop - 2, drop + 2];
+for (const c of [$('full'), $('zoom')]) c.onclick = e => {
+  if (target) return;
+  const [a, b] = range(c);
+  setDrop(a + e.offsetX / c.clientWidth * (b - a));
+};
+
+function draw(c) {
+  const w = c.width = c.clientWidth, h = c.height = c.clientHeight, g = c.getContext('2d');
+  const [a, b] = range(c), data = buf.getChannelData(0), x = t => (t - a) / (b - a) * w;
+  for (let p = 0; p < w; p += 3) {
+    const t = a + p / w * (b - a), i0 = Math.floor(t * buf.sampleRate), n = (b - a) * 3 / w * buf.sampleRate;
+    let peak = 0;
+    for (let i = i0; i < i0 + n; i += Math.max(1, Math.floor(n / 200))) peak = Math.max(peak, Math.abs(data[i] || 0));
+    const low = (bass[Math.floor(t / HOP)] || 0) / bassMax;
+    g.fillStyle = '#7c88d8'; g.fillRect(p, h / 2 - peak * h / 2, 2, Math.max(1, peak * h));
+    g.fillStyle = '#ff6b4a'; g.fillRect(p, h / 2 - low * peak * h / 2, 2, low * peak * h);
+  }
+  g.fillStyle = '#ffffff'; g.fillRect(x(drop) - 1, 0, 3, h);
+  if (src && ctx.currentTime > at) { g.fillStyle = '#ffd9a0'; g.fillRect(x(ctx.currentTime - at), 0, 2, h); }
+}
+
+(function frame() {
+  const end = target ?? newYear(), left = end - Date.now(), boom = !!target && left <= 0;
+  document.body.classList.toggle('boom', boom);
+  const s = Math.max(0, Math.ceil(left / 1000)), p = n => String(n).padStart(2, '0');
+  const text = boom ? (new Date(end).getMonth() === 0 && new Date(end).getDate() === 1 && end % 60000 === 0 ? `Feliz ${new Date(end).getFullYear()}!` : 'Drop!')
+    : `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
+  if ($('clock').textContent !== text) $('clock').textContent = text;
+  if (buf && !$('editor').hidden) { draw($('full')); draw($('zoom')); }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
